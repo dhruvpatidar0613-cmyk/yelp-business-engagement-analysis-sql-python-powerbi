@@ -1,0 +1,11 @@
+mysql.env
+*.env
+logs/
+.DS_Store
+*.csv
+*.json
+__pycache__/
+.ipynb_checkpoints/
+data/*
+!data/powerbi/
+!data/powerbi/*.csv
