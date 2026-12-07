@@ -85,6 +85,13 @@ yelp-business-engagement-analysis-sql-python-powerbi/
 │   ├── 10_elite_vs_non_elite_engagement.png
 │   └── 11_hourly_engagement_by_type.png
 │
+├── data/                             # Exported Power BI summary data marts
+│   └── powerbi/
+│       ├── restaurant_summary.csv
+│       ├── monthly_engagement.csv
+│       ├── hourly_engagement.csv
+│       └── elite_summary.csv
+│
 ├── dashboard/                        # Power BI dashboard file
 │   └── yelp_dashboard.pbix
 │
