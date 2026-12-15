@@ -4,6 +4,7 @@
 # 1. Import Libraries
 # ---------------------------------------------------------
 import os
+import time
 import logging
 import pandas as pd
 from dotenv import load_dotenv
@@ -27,12 +28,16 @@ logging.basicConfig(
 # 3. Database Connection (mysql.env)
 # ---------------------------------------------------------
 load_dotenv("mysql.env")
-password = quote_plus(os.getenv("MYSQL_PASSWORD"))
+raw_password = os.getenv("MYSQL_PASSWORD")
+if not raw_password:
+    raise ValueError("MYSQL_PASSWORD is not set in mysql.env")
 
+password = quote_plus(raw_password)
 engine = create_engine(
     f"mysql+pymysql://root:{password}@localhost:3306/yelp_business_analysis"
 )
 
+logging.info("MYSQL connection ready")
 print("MYSQL connection ready")
 
 with engine.connect() as conn:
@@ -40,7 +45,7 @@ with engine.connect() as conn:
 
 
 def ensure_target_business_table(conn):
-    """Ensure indexed lookup table of 35,004 open restaurants exists."""
+    """Ensure indexed lookup table of open restaurants exists."""
     logging.info("Ensuring temp_target_biz lookup table is populated...")
     conn.execute(text("DROP TABLE IF EXISTS temp_target_biz;"))
     conn.execute(
@@ -70,12 +75,102 @@ def ensure_target_business_table(conn):
     logging.info("temp_target_biz created successfully.")
 
 
+def reconcile_exports(df_rest, df_monthly, df_hourly, df_elite):
+    """Verify exported Power BI CSV DataFrames match MySQL source counts and key totals."""
+    logging.info("Running post-export reconciliation checks...")
+
+    with engine.connect() as conn:
+        db_ref = conn.execute(
+            text(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM temp_target_biz) AS target_biz_count,
+                    (SELECT COUNT(*)
+                     FROM review r
+                     INNER JOIN temp_target_biz t ON r.business_id = t.business_id) AS target_review_count,
+                    (SELECT COUNT(*)
+                     FROM tip tp
+                     INNER JOIN temp_target_biz t ON tp.business_id = t.business_id) AS target_tip_count,
+                    (SELECT COUNT(*) FROM user) AS total_users,
+                    (SELECT COALESCE(SUM(review_count), 0) FROM user) AS total_user_reviews
+                """
+            )
+        ).mappings().one()
+
+    target_biz = int(db_ref["target_biz_count"])
+    target_reviews = int(db_ref["target_review_count"])
+    target_tips = int(db_ref["target_tip_count"])
+    total_users = int(db_ref["total_users"])
+    total_user_reviews = int(db_ref["total_user_reviews"])
+
+    # 1. restaurant_summary reconciliation
+    rest_rows = len(df_rest)
+    rest_tips = int(df_rest["tip_count"].fillna(0).sum())
+    logging.info(
+        f"Reconcile [restaurant_summary]: rows={rest_rows:,} vs target_biz={target_biz:,} | tips={rest_tips:,} vs target_tips={target_tips:,}"
+    )
+    assert rest_rows == target_biz and rest_rows > 0, (
+        f"restaurant_summary row mismatch: exported={rest_rows:,}, expected={target_biz:,}"
+    )
+    assert rest_tips == target_tips, (
+        f"restaurant_summary tip_count mismatch: exported={rest_tips:,}, expected={target_tips:,}"
+    )
+
+    # 2. monthly_engagement reconciliation
+    monthly_reviews = int(df_monthly["review_count"].fillna(0).sum())
+    monthly_tips = int(df_monthly["tip_count"].fillna(0).sum())
+    logging.info(
+        f"Reconcile [monthly_engagement]: rows={len(df_monthly):,} | reviews={monthly_reviews:,} vs {target_reviews:,} | tips={monthly_tips:,} vs {target_tips:,}"
+    )
+    assert len(df_monthly) > 0, "monthly_engagement is empty!"
+    assert monthly_reviews == target_reviews, (
+        f"monthly_engagement review_count mismatch: exported={monthly_reviews:,}, expected={target_reviews:,}"
+    )
+    assert monthly_tips == target_tips, (
+        f"monthly_engagement tip_count mismatch: exported={monthly_tips:,}, expected={target_tips:,}"
+    )
+
+    # 3. hourly_engagement reconciliation
+    hourly_reviews = int(df_hourly["review_count"].fillna(0).sum())
+    hourly_tips = int(df_hourly["tip_count"].fillna(0).sum())
+    logging.info(
+        f"Reconcile [hourly_engagement]: rows={len(df_hourly):,} | reviews={hourly_reviews:,} vs {target_reviews:,} | tips={hourly_tips:,} vs {target_tips:,}"
+    )
+    assert len(df_hourly) == 24, f"hourly_engagement expected 24 hours, got {len(df_hourly)}"
+    assert hourly_reviews == target_reviews, (
+        f"hourly_engagement review_count mismatch: exported={hourly_reviews:,}, expected={target_reviews:,}"
+    )
+    assert hourly_tips == target_tips, (
+        f"hourly_engagement tip_count mismatch: exported={hourly_tips:,}, expected={target_tips:,}"
+    )
+
+    # 4. elite_summary reconciliation
+    elite_users = int(df_elite["user_count"].fillna(0).sum())
+    elite_reviews = int(df_elite["total_reviews"].fillna(0).sum())
+    logging.info(
+        f"Reconcile [elite_summary]: rows={len(df_elite):,} | users={elite_users:,} vs {total_users:,} | reviews={elite_reviews:,} vs {total_user_reviews:,}"
+    )
+    assert len(df_elite) == 2, f"elite_summary expected 2 tiers, got {len(df_elite)}"
+    assert elite_users == total_users, (
+        f"elite_summary user_count mismatch: exported={elite_users:,}, expected={total_users:,}"
+    )
+    assert elite_reviews == total_user_reviews, (
+        f"elite_summary total_reviews mismatch: exported={elite_reviews:,}, expected={total_user_reviews:,}"
+    )
+
+    logging.info("Reconciliation PASSED: All 4 Power BI CSV exports match MySQL source totals.")
+    print("Reconciliation PASSED: All 4 Power BI CSV exports match MySQL source totals.")
+
+
 def export_tables():
+    start = time.time()
+    logging.info("Starting Yelp Power BI data mart export pipeline...")
+
     with engine.connect() as conn:
         ensure_target_business_table(conn)
 
     # ---------------------------------------------------------
-    # 4. Export 1: restaurant_summary.csv (~35,004 rows)
+    # 4. Export 1: restaurant_summary.csv
     # ---------------------------------------------------------
     logging.info("Exporting restaurant_summary.csv...")
     query_restaurant = """
@@ -244,8 +339,14 @@ def export_tables():
     logging.info(f"Saved elite_summary.csv ({len(df_elite):,} rows)")
     print(f"[4/4] elite_summary.csv exported -> {len(df_elite):,} rows")
 
-    logging.info("All 4 Power BI CSVs exported successfully.")
-    print("\nDone! All 4 files saved in data/powerbi/.")
+    # ---------------------------------------------------------
+    # 8. Post-Export Reconciliation
+    # ---------------------------------------------------------
+    reconcile_exports(df_rest, df_monthly, df_hourly, df_elite)
+
+    elapsed_min = (time.time() - start) / 60
+    logging.info(f"All 4 Power BI CSVs exported and reconciled in {elapsed_min:.2f} minutes.")
+    print(f"\nDone! All 4 files saved and verified in data/powerbi/ ({elapsed_min:.2f} min).")
 
 
 if __name__ == "__main__":
